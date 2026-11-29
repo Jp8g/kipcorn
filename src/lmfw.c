@@ -541,7 +541,7 @@ lmfw_window lmfw_wl_create_window(lmfw_context* context, uint32_t width, uint32_
 
     windowData->windowBackend = LMFW_WINDOW_BACKEND_WL;
 
-    windowData->eventQueue.capacity = LMFW_EVENT_QUEUE_STARTING_CAPACITY - 30;
+    windowData->eventQueue.capacity = LMFW_EVENT_QUEUE_STARTING_CAPACITY;
     windowData->eventQueue.events = malloc(LMFW_EVENT_QUEUE_STARTING_CAPACITY * sizeof(lmfw_event));
 
     windowData->platformWindowData.wlWindowData = malloc(sizeof(lmfw_wl_window_data));
