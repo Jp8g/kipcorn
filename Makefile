@@ -1,32 +1,30 @@
 CC = gcc
-CFLAGS = -std=c99 -Wall -O3 -fvisibility=hidden
+CFLAGS = -std=c99 -Wall -O3 -fvisibility=hidden -fno-pie
 NAME = liblmfw.a
 
-KIPCORN_WL ?= 0
-KIPCORN_XCB ?= 0
-KIPCORN_OPENGL ?= 0
+LMFW_WL ?= 0
+LMFW_XCB ?= 0
 
 INC_DIRS = include external
 INC_FLAGS = $(addprefix -I,$(INC_DIRS))
 
-PKGS =
+PKGS = ""
 
-ifeq ($(KIPCORN_WL), 1)
+ifeq ($(LMFW_WL), 1)
 	PKGS += wayland-client xkbcommon
-	CFLAGS += -DKIPCORN_WL
+	CFLAGS += -DLMFW_WL
 endif
 
-ifeq ($(KIPCORN_XCB), 1)
-	PKGS += xcb
-	CFLAGS += -DKIPCORN_XCB
+ifeq ($(LMFW_XCB), 1)
+	PKGS += xcb xcb-xinput xkbcommon-x11 xkbcommon
+	CFLAGS += -DLMFW_XCB
 endif
 
-ifeq ($(KIPCORN_XLIB), 1)
-	PKGS += x11
-	CFLAGS += -DKIPCORN_XLIB
-endif
+PKG_CFLAGS = ""
 
-PKG_CFLAGS = $(shell pkg-config --cflags $(PKGS))
+ifneq ($(PKGS), "")
+	PKG_CFLAGS += $(shell pkg-config --cflags $(PKGS))
+endif
 
 ALL_CFLAGS = $(CFLAGS) $(PKG_CFLAGS) $(INC_FLAGS)
 

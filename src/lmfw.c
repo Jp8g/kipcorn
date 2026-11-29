@@ -1,108 +1,482 @@
 #include <lmfw/lmfw.h>
 
-lmfw_window_data* lmfwWindows;
-uint32_t lmfwWindowCount = 0;
-uint32_t lmfwWindowCapacity = 0;
-
-lmfw_window keyboardFocusedLmfwWindow = LMFW_WINDOW_INVALID;
-lmfw_window pointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
-
-#ifdef LMFW_WL
-#include <wayland-client-core.h>
-#include <wayland-client-protocol.h>
-#include <wayland-util.h>
-#include <xkbcommon/xkbcommon.h>
-#include <wayland/xdg-decoration-unstable-v1.h>
-#include <xkbcommon/xkbcommon.h>
-#include <sys/mman.h>
-#include <sys/poll.h>
-#include <stdlib.h>
-#include <string.h>
-#endif
-
-#ifdef LMFW_XCB
-#include <xcb/xcb.h>
-#include <stdlib.h>
-#include <string.h>
-#endif
-
-#ifdef LMFW_XLIB
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
-#include <X11/Xresource.h>
-#include <stdlib.h>
-#include <string.h>
-#endif
-
-#include <stdint.h>
-#include <unistd.h>
-
-inline lmfw_window_type lmfw_get_window_type(lmfw_window window) {
-    return lmfwWindows[window].windowType;
+lmfw_window_backend lmfw_get_window_backend(lmfw_context* context, lmfw_window window) {
+    return context->lmfwWindows[window].windowBackend;
 }
 
-inline lmfw_window_type lmfw_get_graphics_backend(lmfw_window window) {
-    return lmfwWindows[window].windowType & 0b00000001;
+static inline void lmfw_event_enqueue(lmfw_window_data* windowData, lmfw_event event) {
+    uint32_t head = windowData->eventQueue.head;
+    uint32_t tail = windowData->eventQueue.tail;
+    uint32_t capacity = windowData->eventQueue.capacity;
+
+    if (LMFW_UNLIKELY(tail - head == capacity)) {
+        uint32_t count = tail - head;
+        uint32_t newCapacity = capacity * 2;
+
+        lmfw_event* oldEvents = windowData->eventQueue.events;
+        lmfw_event* newEvents = malloc(newCapacity * sizeof(lmfw_event));
+        if (!newEvents) return;
+
+        uint32_t wrappedHead = head & (capacity - 1);
+
+        if (LMFW_LIKELY(!!wrappedHead)) {
+            memcpy(newEvents, &oldEvents[wrappedHead], (capacity - wrappedHead) * sizeof(lmfw_event));
+            memcpy(&newEvents[capacity - wrappedHead], oldEvents, wrappedHead * sizeof(lmfw_event));
+        } else {
+            memcpy(newEvents, oldEvents, capacity * sizeof(lmfw_event));
+        }
+
+        free(oldEvents);
+
+        windowData->eventQueue.events = newEvents;
+        windowData->eventQueue.capacity = newCapacity;
+        windowData->eventQueue.head = 0;
+        windowData->eventQueue.tail = count;
+
+        head = 0;
+        tail = count;
+        capacity = newCapacity;
+    }
+
+    windowData->eventQueue.events[tail & (capacity - 1)] = event;
+    windowData->eventQueue.tail++;
 }
 
-inline lmfw_window_type lmfw_get_window_backend(lmfw_window window) {
-    return lmfwWindows[window].windowType & 0b00001110;
+static inline lmfw_event lmfw_event_dequeue(lmfw_window_data* windowData) {
+    uint32_t head = windowData->eventQueue.head;
+    uint32_t tail = windowData->eventQueue.tail;
+    uint32_t capacity = windowData->eventQueue.capacity;
+
+    if (LMFW_UNLIKELY(head == tail)) {
+        lmfw_event event = {
+            .generic.eventType = LMFW_EVENT_TYPE_ENUM_MAX,
+        };
+
+        return event;
+    }
+
+    lmfw_event* event = &windowData->eventQueue.events[head & (capacity - 1)];
+    windowData->eventQueue.head++;
+
+    return *event;
 }
 
-inline uint32_t lmfw_get_width(lmfw_window window) {
-    return lmfwWindows[window].width;
+inline lmfw_event lmfw_get_next_event(lmfw_context* context, lmfw_window window) {
+    return lmfw_event_dequeue(&context->lmfwWindows[window]);
 }
 
-inline uint32_t lmfw_get_height(lmfw_window window) {
-    return lmfwWindows[window].height;
+static inline void pack_i28vec2(uint8_t out[7], int32_t x, int32_t y) {
+    uint64_t ux = (uint32_t)x & 0x0FFFFFFF;
+    uint64_t uy = (uint32_t)y & 0x0FFFFFFF;
+
+    uint64_t packed = ux | (uy << 28);
+
+    memcpy(out, &packed, 7 * sizeof(uint8_t));
 }
 
-inline lmfw_fixed_point lmfw_pointer_get_x(lmfw_window window) {
-    return lmfwWindows[window].pointerX;
+static inline void pack_u28vec2(uint8_t out[7], uint32_t x, uint32_t y) {
+    pack_i28vec2(out, x, y);
 }
 
-inline lmfw_fixed_point lmfw_pointer_get_y(lmfw_window window) {
-    return lmfwWindows[window].pointerY;
+static inline void pack_f28vec2(uint8_t out[7], float x, float y) {
+    uint32_t ix, iy;
+    memcpy(&ix, &x, sizeof(uint32_t));
+    memcpy(&iy, &y, sizeof(uint32_t));
+
+    uint64_t ux = (ix >> 4) & 0x0FFFFFFF;
+    uint64_t uy = (iy >> 4) & 0x0FFFFFFF;
+
+    uint64_t packed = ux | (uy << 28);
+    memcpy(out, &packed, 7 * sizeof(uint8_t));
 }
 
-inline void lmfw_pointer_set_x(lmfw_window window, lmfw_fixed_point pointerX) {
-    lmfwWindows[window].pointerX = pointerX;
+static inline void pack_f24vec2(uint8_t out[6], float x, float y) {
+    uint32_t ix, iy;
+    memcpy(&ix, &x, sizeof(uint32_t));
+    memcpy(&iy, &y, sizeof(uint32_t));
+
+    uint64_t ux = (ix >> 8) & 0x00FFFFFF;
+    uint64_t uy = (iy >> 8) & 0x00FFFFFF;
+
+    uint64_t packed = ux | (uy << 24);
+    memcpy(out, &packed, 6 * sizeof(uint8_t));
 }
 
-inline void lmfw_pointer_set_y(lmfw_window window, lmfw_fixed_point pointerY) {
-    lmfwWindows[window].pointerY = pointerY;
+inline void lmfw_unpack_i28vec2(const uint8_t packed[7], int32_t* x, int32_t* y) {
+    uint64_t registers = 0;
+    memcpy(&registers, packed, 7 * sizeof(uint8_t));
+
+    int32_t ux = (int32_t)(registers & 0x0FFFFFFF);
+    int32_t uy = (int32_t)((registers >> 28) & 0x0FFFFFFF);
+
+    *x = (ux << 4) >> 4;
+    *y = (uy << 4) >> 4;
 }
 
-inline uint8_t* lmfw_get_pixels(lmfw_window window) {
-    return lmfwWindows[window].pixels;
+inline void lmfw_unpack_u28vec2(const uint8_t packed[7], uint32_t* x, uint32_t* y) {
+    lmfw_unpack_i28vec2(packed, (int32_t*)x, (int32_t*)y);
 }
 
-inline int32_t lmfw_fixed_point_to_int(lmfw_fixed_point fixedPoint) {
-    return fixedPoint >> 8;
+inline void lmfw_unpack_f28vec2(const uint8_t packed[7], float* x, float* y) {
+    uint64_t registers = 0;
+    memcpy(&registers, packed, 7 * sizeof(uint8_t));
+
+    uint32_t ux = (uint32_t)(registers & 0x0FFFFFFF) << 4;
+    uint32_t ub = (uint32_t)((registers >> 28) & 0x0FFFFFFF) << 4;
+
+    memcpy(x, &ux, sizeof(float));
+    memcpy(y, &ub, sizeof(float));
 }
 
-inline int32_t lmfw_fixed_point_to_int_round(lmfw_fixed_point fixedPoint) {
-    return (fixedPoint + 0b10000000) >> 8;
+inline void lmfw_unpack_f24vec2(const uint8_t packed[6], float* x, float* y) {
+    uint64_t registers = 0;
+    memcpy(&registers, packed, 6 * sizeof(uint8_t));
+
+    uint32_t ux = (uint32_t)(registers & 0x00FFFFFF) << 8;
+    uint32_t ub = (uint32_t)((registers >> 24) & 0x00FFFFFF) << 8;
+
+    memcpy(x, &ux, sizeof(float));
+    memcpy(y, &ub, sizeof(float));
 }
 
-inline double lmfw_fixed_point_to_double(lmfw_fixed_point fixedPoint) {
-    return (double)fixedPoint / 256.0;
+void lmfw_shutdown(lmfw_context* context) {
+    context->lmfwWindowTail = 0;
+    context->lmfwWindowCapacity = 0;
+    free(context->lmfwWindows);
 }
 
-inline bool lmfw_is_key_down(lmfw_window window, lmfw_key key) {
-    return key < 139 && lmfwWindows[window].keyStates[key];
+static inline void lmfw_key_pressed_event_enqueue(lmfw_window_data* windowData, lmfw_key key, uint32_t sym) {
+    lmfw_key_pressed_event event = {
+        .sym = sym,
+        .key = key,
+        .eventType = LMFW_EVENT_TYPE_KEY_PRESSED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
 }
 
-inline bool lmfw_window_is_open(lmfw_window window) {
-    return lmfwWindows[window].open;
+static inline void lmfw_key_released_event_enqueue(lmfw_window_data* windowData, lmfw_key key, uint32_t sym) {
+    lmfw_key_released_event event = {
+        .sym = sym,
+        .key = key,
+        .eventType = LMFW_EVENT_TYPE_KEY_RELEASED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_text_input_event_enqueue(lmfw_window_data* windowData, char* chars, uint8_t textInputLength) {
+    lmfw_text_input_event event = {
+        .textInputLength = textInputLength,
+        .eventType = LMFW_EVENT_TYPE_TEXT_INPUT,
+    };
+
+    memcpy(event.chars, chars, textInputLength);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_button_pressed_event_enqueue(lmfw_window_data* windowData, lmfw_mouse_button mouseButton) {
+    lmfw_mouse_button_pressed_event event = {
+        .mouseButton = mouseButton,
+        .eventType = LMFW_EVENT_TYPE_MOUSE_BUTTON_PRESSED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_button_released_event_enqueue(lmfw_window_data* windowData, lmfw_mouse_button mouseButton) {
+    lmfw_mouse_button_released_event event = {
+        .mouseButton = mouseButton,
+        .eventType = LMFW_EVENT_TYPE_MOUSE_BUTTON_RELEASED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_scroll_event_enqueue(lmfw_window_data* windowData, float x, float y, bool discrete) {
+    lmfw_mouse_scroll_event event = {
+        .discrete = discrete,
+        .eventType = LMFW_EVENT_TYPE_MOUSE_SCROLL,
+    };
+
+    pack_f24vec2(event.f24vec2, x, y);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_motion_event_enqueue(lmfw_window_data* windowData, int32_t x, int32_t y) {
+    lmfw_mouse_motion_event event = {
+        .eventType = LMFW_EVENT_TYPE_MOUSE_MOTION,
+    };
+
+    pack_i28vec2(event.i28vec2, x, y);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_motion_raw_event_enqueue(lmfw_window_data* windowData, float x, float y) {
+    lmfw_mouse_motion_raw_event event = {
+        .eventType = LMFW_EVENT_TYPE_MOUSE_MOTION_RAW,
+    };
+
+    pack_f28vec2(event.f28vec2, x, y);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_enter_event_enqueue(lmfw_window_data* windowData) {
+    lmfw_mouse_enter_event event = {
+        .eventType = LMFW_EVENT_TYPE_MOUSE_ENTER,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_mouse_leave_event_enqueue(lmfw_window_data* windowData) {
+    lmfw_mouse_leave_event event = {
+        .eventType = LMFW_EVENT_TYPE_MOUSE_LEAVE,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_window_focused_event_enqueue(lmfw_window_data* windowData) {
+    lmfw_window_focused_event event = {
+        .eventType = LMFW_EVENT_TYPE_WINDOW_FOCUSED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_window_unfocused_event_enqueue(lmfw_window_data* windowData) {
+    lmfw_window_unfocused_event event = {
+        .eventType = LMFW_EVENT_TYPE_WINDOW_UNFOCUSED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_content_scale_changed_event_enqueue(lmfw_window_data* windowData, float scale) {
+    lmfw_content_scale_changed_event event = {
+        .scale = scale,
+        .eventType = LMFW_EVENT_TYPE_CONTENT_SCALE_CHANGED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_window_resized_event_enqueue(lmfw_window_data* windowData, uint32_t x, uint32_t y) {
+    lmfw_window_resized_event event = {
+        .eventType = LMFW_EVENT_TYPE_WINDOW_RESIZED,
+    };
+
+    pack_u28vec2(event.u28vec2, x, y);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_window_moved_event_enqueue(lmfw_window_data* windowData, int32_t x, int32_t y) {
+    lmfw_window_moved_event event = {
+        .eventType = LMFW_EVENT_TYPE_WINDOW_MOVED,
+    };
+
+    pack_u28vec2(event.i28vec2, x, y);
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+static inline void lmfw_window_closed_event_enqueue(lmfw_window_data* windowData) {
+    lmfw_window_closed_event event = {
+        .eventType = LMFW_EVENT_TYPE_WINDOW_CLOSED,
+    };
+
+    lmfw_event_enqueue(windowData, (lmfw_event)event);
+}
+
+lmfw_key evdev_to_lmfw_key_lookup[127] = {
+    LMFW_KEY_ENUM_MAX,
+
+    LMFW_KEY_ESC,
+    LMFW_KEY_1,
+    LMFW_KEY_2,
+    LMFW_KEY_3,
+    LMFW_KEY_4,
+    LMFW_KEY_5,
+    LMFW_KEY_6,
+    LMFW_KEY_7,
+    LMFW_KEY_8,
+    LMFW_KEY_9,
+    LMFW_KEY_0,
+    LMFW_KEY_MINUS,
+    LMFW_KEY_EQUAL,
+    LMFW_KEY_BACKSPACE,
+    LMFW_KEY_TAB,
+    LMFW_KEY_Q,
+    LMFW_KEY_W,
+    LMFW_KEY_E,
+    LMFW_KEY_R,
+    LMFW_KEY_T,
+    LMFW_KEY_Y,
+    LMFW_KEY_U,
+    LMFW_KEY_I,
+    LMFW_KEY_O,
+    LMFW_KEY_P,
+    LMFW_KEY_LEFTBRACE,
+    LMFW_KEY_RIGHTBRACE,
+    LMFW_KEY_ENTER,
+    LMFW_KEY_LEFTCTRL,
+    LMFW_KEY_A,
+    LMFW_KEY_S,
+    LMFW_KEY_D,
+    LMFW_KEY_F,
+    LMFW_KEY_G,
+    LMFW_KEY_H,
+    LMFW_KEY_J,
+    LMFW_KEY_K,
+    LMFW_KEY_L,
+    LMFW_KEY_SEMICOLON,
+    LMFW_KEY_APOSTROPHE,
+    LMFW_KEY_GRAVE,
+    LMFW_KEY_LEFTSHIFT,
+    LMFW_KEY_BACKSLASH,
+    LMFW_KEY_Z,
+    LMFW_KEY_X,
+    LMFW_KEY_C,
+    LMFW_KEY_V,
+    LMFW_KEY_B,
+    LMFW_KEY_N,
+    LMFW_KEY_M,
+    LMFW_KEY_COMMA,
+    LMFW_KEY_DOT,
+    LMFW_KEY_SLASH,
+    LMFW_KEY_RIGHTSHIFT,
+    LMFW_KEY_KP_ASTERISK,
+    LMFW_KEY_LEFTALT,
+    LMFW_KEY_SPACE,
+    LMFW_KEY_CAPSLOCK,
+    LMFW_KEY_F1,
+    LMFW_KEY_F2,
+    LMFW_KEY_F3,
+    LMFW_KEY_F4,
+    LMFW_KEY_F5,
+    LMFW_KEY_F6,
+    LMFW_KEY_F7,
+    LMFW_KEY_F8,
+    LMFW_KEY_F9,
+    LMFW_KEY_F10,
+    LMFW_KEY_NUMLOCK,
+    LMFW_KEY_SCROLLLOCK,
+    LMFW_KEY_KP_7,
+    LMFW_KEY_KP_8,
+    LMFW_KEY_KP_9,
+    LMFW_KEY_KP_MINUS,
+    LMFW_KEY_KP_4,
+    LMFW_KEY_KP_5,
+    LMFW_KEY_KP_6,
+    LMFW_KEY_KP_PLUS,
+    LMFW_KEY_KP_1,
+    LMFW_KEY_KP_2,
+    LMFW_KEY_KP_3,
+    LMFW_KEY_KP_0,
+    LMFW_KEY_KP_DOT,
+
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+
+    LMFW_KEY_F11,
+    LMFW_KEY_F12,
+
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+
+    LMFW_KEY_KP_ENTER,
+    LMFW_KEY_RIGHTCTRL,
+    LMFW_KEY_KP_SLASH,
+    LMFW_KEY_PRINTSCREEN,
+    LMFW_KEY_RIGHTALT,
+
+    LMFW_KEY_ENUM_MAX,
+
+    LMFW_KEY_HOME,
+    LMFW_KEY_UP,
+    LMFW_KEY_PAGEUP,
+    LMFW_KEY_LEFT,
+    LMFW_KEY_RIGHT,
+    LMFW_KEY_END,
+    LMFW_KEY_DOWN,
+    LMFW_KEY_PAGEDOWN,
+    LMFW_KEY_INSERT,
+    LMFW_KEY_DELETE,
+
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+    LMFW_KEY_ENUM_MAX,
+
+    LMFW_KEY_LEFTMETA,
+    LMFW_KEY_RIGHTMETA,
+};
+
+static inline lmfw_key evdev_to_lmfw_key(uint32_t evdev) {
+    if (LMFW_UNLIKELY(evdev > 126)) return LMFW_KEY_ENUM_MAX;
+    return evdev_to_lmfw_key_lookup[evdev];
+}
+
+lmfw_mouse_button evdev_to_lmfw_mouse_button_lookup[23] = {
+    LMFW_MOUSE_BUTTON_0,
+    LMFW_MOUSE_BUTTON_1,
+    LMFW_MOUSE_BUTTON_2,
+    LMFW_MOUSE_BUTTON_3,
+    LMFW_MOUSE_BUTTON_4,
+    LMFW_MOUSE_BUTTON_5,
+    LMFW_MOUSE_BUTTON_6,
+    LMFW_MOUSE_BUTTON_7,
+    LMFW_MOUSE_BUTTON_8,
+    LMFW_MOUSE_BUTTON_9,
+
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+    LMFW_MOUSE_BUTTON_ENUM_MAX,
+
+    LMFW_MOUSE_BUTTON_LEFT,
+    LMFW_MOUSE_BUTTON_RIGHT,
+    LMFW_MOUSE_BUTTON_MIDDLE,
+    LMFW_MOUSE_BUTTON_BACK,
+    LMFW_MOUSE_BUTTON_FORWARD,
+    LMFW_MOUSE_BUTTON_FORWARD,
+    LMFW_MOUSE_BUTTON_BACK,
+};
+
+static inline lmfw_mouse_button evdev_to_lmfw_mouse_button(uint32_t evdev) {
+    if (LMFW_UNLIKELY(evdev > 0x116 || evdev < 0x100)) return LMFW_MOUSE_BUTTON_ENUM_MAX;
+    return evdev_to_lmfw_mouse_button_lookup[evdev - 256];
 }
 
 #ifdef LMFW_WL
 void lmfw_wl_configure_xdg_surface(void* data, struct xdg_surface* surface, uint32_t serial);
-void lmfw_wl_toplevel_configuration(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height, struct wl_array* states);
-void lmfw_wl_toplevel_close(void* data, struct xdg_toplevel* toplevel);
-void lmfw_wl_toplevel_configure_bounds(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height);
-void lmfw_wl_toplevel_wm_capabilities(void* data, struct xdg_toplevel* toplevel, struct wl_array* states);
+void lmfw_xdg_toplevel_configuration(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height, struct wl_array* states);
+void lmfw_xdg_toplevel_close(void* data, struct xdg_toplevel* toplevel);
+void lmfw_xdg_toplevel_configure_bounds(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height);
+void lmfw_xdg_toplevel_wm_capabilities(void* data, struct xdg_toplevel* toplevel, struct wl_array* states);
 void lmfw_wl_seat_capabilities(void* data, struct wl_seat* seat, uint32_t capabilities);
 void lmfw_wl_seat_name(void* data, struct wl_seat* seat, const char* name);
 void lmfw_wl_keyboard_keymap(void* data, struct wl_keyboard* wl_keyboard, uint32_t format, int32_t fd, uint32_t size);
@@ -111,177 +485,133 @@ void lmfw_wl_keyboard_leave(void* data, struct wl_keyboard* wl_keyboard, uint32_
 void lmfw_wl_keyboard_key(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
 void lmfw_wl_keyboard_modifiers(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group);
 void lmfw_wl_keyboard_repeat_info(void* data, struct wl_keyboard* wl_keyboard, int32_t rate, int32_t delay);
-void lmfw_wl_pointer_enter(void *data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface, wl_fixed_t surface_x, wl_fixed_t surface_y);
-void lmfw_wl_pointer_leave(void *data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface);
-void lmfw_wl_pointer_motion(void *data, struct wl_pointer* wl_pointer, uint32_t time, wl_fixed_t surface_x, wl_fixed_t surface_y);
-void lmfw_wl_pointer_button(void *data, struct wl_pointer* wl_pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
+void lmfw_wl_pointer_enter(void* data, struct wl_pointer* wlPointer, uint32_t serial, struct wl_surface* surface, wl_fixed_t surfaceX, wl_fixed_t surfaceY);
+void lmfw_wl_pointer_leave(void* data, struct wl_pointer* wlPointer, uint32_t serial, struct wl_surface* surface);
+void lmfw_wl_pointer_motion(void* data, struct wl_pointer* wlPointer, uint32_t time, wl_fixed_t surfaceX, wl_fixed_t surfaceY);
+void lmfw_wl_pointer_button(void* data, struct wl_pointer* wlPointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
+void lmfw_wl_pointer_axis(void* data, struct wl_pointer* wlPointer, uint32_t time, uint32_t axis, wl_fixed_t value);
+void lmfw_wl_pointer_frame(void* data, struct wl_pointer* wlPointer);
+void lmfw_wl_pointer_axis_source(void* data, struct wl_pointer* wlPointer, uint32_t axis_source);
+void lmfw_wl_pointer_axis_stop(void* data, struct wl_pointer* wlPointer, uint32_t time, uint32_t axis);
+void lmfw_wl_pointer_axis_discrete(void* data, struct wl_pointer* wlPointer, uint32_t axis, int32_t discrete);
+void lmfw_wl_pointer_axis_value120(void* data, struct wl_pointer* wlPointer, uint32_t axis, int32_t value120);
+void lmfw_wl_pointer_axis_relative_direction(void* data, struct wl_pointer* wlPointer, uint32_t axis, uint32_t direction);
+void lmfw_wl_pointer_relative_motion(void *data, struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1, uint32_t utime_hi, uint32_t utime_lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel);
 void lmfw_wl_xdg_ping(void* data, struct xdg_wm_base* shell, uint32_t serial);
 void lmfw_wl_registry_global(void* data, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version);
 void lmfw_wl_registry_global_remove(void* data, struct wl_registry* registry, uint32_t name);
 
-struct xdg_surface_listener xdgSurfaceListener = {lmfw_wl_configure_xdg_surface};
-struct xdg_toplevel_listener xdgToplevelListener = {lmfw_wl_toplevel_configuration, lmfw_wl_toplevel_close, lmfw_wl_toplevel_configure_bounds, lmfw_wl_toplevel_wm_capabilities};
-struct xdg_wm_base_listener shListener = {lmfw_wl_xdg_ping};
-struct wl_registry_listener registryListener = {lmfw_wl_registry_global, lmfw_wl_registry_global_remove};
+void lmfw_wl_init(lmfw_context* context) {
+    context->wlKeyboardFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+    context->wlPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+    context->wlDisplay = wl_display_connect(NULL);
+    context->wlRegistry = wl_display_get_registry(context->wlDisplay);
 
-struct wl_compositor* wlCompositor;
-struct wl_display* wlDisplay;
-struct wl_registry* wlRegistry;
-struct xdg_wm_base* xdgShell;
-struct zxdg_decoration_manager_v1* xdgDecorationManager;
+    struct wl_registry_listener registryListener = {lmfw_wl_registry_global, lmfw_wl_registry_global_remove};
+    memcpy(&context->registryListener, &registryListener, sizeof(struct wl_registry_listener));
 
-struct wl_shm* wlSharedMemory;
-
-struct wl_seat_listener wlSeatListener = {lmfw_wl_seat_capabilities, lmfw_wl_seat_name};
-
-struct wl_keyboard_listener wlKeyboardListener = {lmfw_wl_keyboard_keymap, lmfw_wl_keyboard_enter, lmfw_wl_keyboard_leave, lmfw_wl_keyboard_key, lmfw_wl_keyboard_modifiers, lmfw_wl_keyboard_repeat_info};
-
-struct wl_pointer_listener wlPointerListener = {lmfw_wl_pointer_enter, lmfw_wl_pointer_leave, lmfw_wl_pointer_motion, lmfw_wl_pointer_button};
-
-struct xkb_context* xkbContext;
-struct wl_seat* wlSeat;
-
-struct wl_keyboard* wlKeyboard;
-struct xkb_keymap* xkbKeymap;
-struct xkb_state* xkbState;
-
-struct wl_pointer* wlPointer;
-
-bool wlInit = false;
-
-void lmfw_wl_init() {
-    wlInit = true;
-    wlDisplay = wl_display_connect(NULL);
-    wlRegistry = wl_display_get_registry(wlDisplay);
-    wl_registry_add_listener(wlRegistry, &registryListener, NULL);
-    wl_display_roundtrip(wlDisplay);
+    wl_registry_add_listener(context->wlRegistry, &context->registryListener, context);
+    wl_display_roundtrip(context->wlDisplay);
 }
 
-lmfw_window lmfw_wl_create_window(uint32_t width, uint32_t height, const char* title, lmfw_window_type windowType, bool windowDecorations, bool inputPassthrough) {
-    if (!wlInit) {
-        return LMFW_WINDOW_INVALID;
+lmfw_window lmfw_wl_create_window(lmfw_context* context, uint32_t width, uint32_t height, const char* title, bool windowDecorations, bool inputPassthrough) {
+    lmfw_window window = LMFW_WINDOW_INVALID;
+
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].windowBackend == 0) {
+            window = i;
+            break;
+        }
     }
 
-    lmfwWindowCount++;
-
-    uint32_t oldLmfwWindowCapacity = lmfwWindowCapacity;
-    if (lmfwWindowCount >= lmfwWindowCapacity) {
-        lmfwWindowCapacity = lmfwWindowCapacity ? lmfwWindowCapacity * 2 : 1;
-        lmfwWindows = realloc(lmfwWindows, lmfwWindowCapacity * sizeof(lmfw_window_data));
-
-        memset(&lmfwWindows[oldLmfwWindowCapacity], 0, (lmfwWindowCapacity - oldLmfwWindowCapacity) * sizeof(lmfw_window_data));
+    if (window == LMFW_WINDOW_INVALID) {
+        window = context->lmfwWindowTail;
+        context->lmfwWindowTail++;
     }
 
-    lmfw_window window = lmfwWindowCount - 1;
-    lmfw_window_data* windowData = &lmfwWindows[window];
+    if (context->lmfwWindowTail >= context->lmfwWindowCapacity) {
+        uint32_t oldLmfwWindowCapacity = context->lmfwWindowCapacity;
+        context->lmfwWindowCapacity = context->lmfwWindowCapacity ? context->lmfwWindowCapacity * 2 : 1;
+        context->lmfwWindows = realloc(context->lmfwWindows, context->lmfwWindowCapacity * sizeof(lmfw_window_data));
 
-    windowData->width = width;
-    windowData->height = height;
-    windowData->windowType = (windowType & 0b00000001) | LMFW_WINDOW_TYPE_WINDOW_BACKEND_WL;
+        memset(&context->lmfwWindows[oldLmfwWindowCapacity], 0, (context->lmfwWindowCapacity - oldLmfwWindowCapacity) * sizeof(lmfw_window_data));
+    }
+
+    lmfw_window_data* windowData = &context->lmfwWindows[window];
+
+    windowData->windowBackend = LMFW_WINDOW_BACKEND_WL;
+
+    windowData->eventQueue.capacity = LMFW_EVENT_QUEUE_STARTING_CAPACITY - 30;
+    windowData->eventQueue.events = malloc(LMFW_EVENT_QUEUE_STARTING_CAPACITY * sizeof(lmfw_event));
+
     windowData->platformWindowData.wlWindowData = malloc(sizeof(lmfw_wl_window_data));
+
+    windowData->platformWindowData.wlWindowData->pendingWidthConfiguration = width;
+    windowData->platformWindowData.wlWindowData->pendingHeightConfiguration = height;
+
     windowData->platformWindowData.wlWindowData->decorationsEnabled = windowDecorations;
-    windowData->open = false;
 
-    windowData->platformWindowData.wlWindowData->wlSurface = wl_compositor_create_surface(wlCompositor);
+    windowData->platformWindowData.wlWindowData->wlSurface = wl_compositor_create_surface(context->wlCompositor);
 
-    windowData->platformWindowData.wlWindowData->xdgSurface = xdg_wm_base_get_xdg_surface(xdgShell, windowData->platformWindowData.wlWindowData->wlSurface);
+    if (context->xdgShell) {
+        windowData->platformWindowData.wlWindowData->xdgSurface = xdg_wm_base_get_xdg_surface(context->xdgShell, windowData->platformWindowData.wlWindowData->wlSurface);
 
-    xdg_surface_add_listener(windowData->platformWindowData.wlWindowData->xdgSurface, &xdgSurfaceListener, (void*)(uintptr_t)window);
-    windowData->platformWindowData.wlWindowData->xdgToplevel = xdg_surface_get_toplevel(windowData->platformWindowData.wlWindowData->xdgSurface);
-    xdg_toplevel_add_listener(windowData->platformWindowData.wlWindowData->xdgToplevel, &xdgToplevelListener, (void*)(uintptr_t)window);
-    xdg_toplevel_set_title(windowData->platformWindowData.wlWindowData->xdgToplevel, title);
+        struct xdg_surface_listener xdgSurfaceListener = {lmfw_wl_configure_xdg_surface};
+        memcpy(&context->xdgSurfaceListener, &xdgSurfaceListener, sizeof(struct xdg_surface_listener));
+
+        xdg_surface_add_listener(windowData->platformWindowData.wlWindowData->xdgSurface, &context->xdgSurfaceListener, windowData);
+        windowData->platformWindowData.wlWindowData->xdgToplevel = xdg_surface_get_toplevel(windowData->platformWindowData.wlWindowData->xdgSurface);
+
+        struct xdg_toplevel_listener xdgToplevelListener = {lmfw_xdg_toplevel_configuration, lmfw_xdg_toplevel_close, lmfw_xdg_toplevel_configure_bounds, lmfw_xdg_toplevel_wm_capabilities};
+        memcpy(&context->xdgToplevelListener, &xdgToplevelListener, sizeof(struct xdg_toplevel_listener));
+
+        xdg_toplevel_add_listener(windowData->platformWindowData.wlWindowData->xdgToplevel, &context->xdgToplevelListener, windowData);
+        xdg_toplevel_set_title(windowData->platformWindowData.wlWindowData->xdgToplevel, title);
+    }
+
     wl_surface_commit(windowData->platformWindowData.wlWindowData->wlSurface);
 
-    if (windowData->platformWindowData.wlWindowData->decorationsEnabled) {
-        windowData->platformWindowData.wlWindowData->xdgDecorations = zxdg_decoration_manager_v1_get_toplevel_decoration(xdgDecorationManager, windowData->platformWindowData.wlWindowData->xdgToplevel);
+    if (context->xdgDecorationManager && windowDecorations) {
+        windowData->platformWindowData.wlWindowData->xdgDecorations = zxdg_decoration_manager_v1_get_toplevel_decoration(context->xdgDecorationManager, windowData->platformWindowData.wlWindowData->xdgToplevel);
         zxdg_toplevel_decoration_v1_set_mode(windowData->platformWindowData.wlWindowData->xdgDecorations, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     }
 
     if (inputPassthrough) {
-        struct wl_region* region = wl_compositor_create_region(wlCompositor);
+        struct wl_region* region = wl_compositor_create_region(context->wlCompositor);
         wl_surface_set_input_region(windowData->platformWindowData.wlWindowData->wlSurface, region);
         wl_region_destroy(region);
     }
 
-    windowData->open = true;
-
     return window;
 }
 
-struct wl_display* lmfw_wl_get_display() {
-    return wlDisplay;
-}
-
-struct wl_surface* lmfw_wl_get_surface(lmfw_window window) {
-    return lmfwWindows[window].platformWindowData.wlWindowData->wlSurface;
-}
-
-void lmfw_wl_poll_events(bool blocking) {
+void lmfw_wl_poll_events(lmfw_context* context, bool blocking) {
     if (blocking) {
-        wl_display_dispatch(wlDisplay);
+        wl_display_dispatch(context->wlDisplay);
         return;
     }
 
-    wl_display_dispatch_pending(wlDisplay);
+    wl_display_dispatch_pending(context->wlDisplay);
+    while (wl_display_flush(context->wlDisplay) > 0);
 
-    if (wl_display_prepare_read(wlDisplay) == 0) {
+    if (wl_display_prepare_read(context->wlDisplay) == 0) {
         struct pollfd pfd = {
-            .fd = wl_display_get_fd(wlDisplay),
+            .fd = wl_display_get_fd(context->wlDisplay),
             .events = POLLIN
         };
 
-        wl_display_flush(wlDisplay);
-
         if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-            wl_display_read_events(wlDisplay);
+            wl_display_read_events(context->wlDisplay);
         } else {
-            wl_display_cancel_read(wlDisplay);
+            wl_display_cancel_read(context->wlDisplay);
         }
-
-        wl_display_dispatch_pending(wlDisplay);
     }
+
+    wl_display_dispatch_pending(context->wlDisplay);
 }
 
-void lmfw_wl_submit_frame(lmfw_window window) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
-
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            if (!windowData->pixels) return;
-
-            wl_surface_attach(windowData->platformWindowData.wlWindowData->wlSurface, windowData->platformWindowData.wlWindowData->wlBuffer, 0, 0);
-            wl_surface_damage(windowData->platformWindowData.wlWindowData->wlSurface, 0, 0, windowData->width, windowData->height);
-            wl_surface_commit(windowData->platformWindowData.wlWindowData->wlSurface);
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
-}
-
-void lmfw_wl_close_window(lmfw_window window) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
-
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            if (windowData->platformWindowData.wlWindowData->wlBuffer) wl_buffer_destroy(windowData->platformWindowData.wlWindowData->wlBuffer);
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
+void lmfw_wl_close_window(lmfw_context* context, lmfw_window window) {
+    lmfw_window_data* windowData = &context->lmfwWindows[window];
 
     if (windowData->platformWindowData.wlWindowData->decorationsEnabled) {
         zxdg_toplevel_decoration_v1_destroy(windowData->platformWindowData.wlWindowData->xdgDecorations);
@@ -294,186 +624,282 @@ void lmfw_wl_close_window(lmfw_window window) {
     wl_surface_destroy(windowData->platformWindowData.wlWindowData->wlSurface);
 
     free(windowData->platformWindowData.wlWindowData);
-    memset(windowData, 0, sizeof(lmfw_window_data));
+
+    free(windowData->eventQueue.events);
+    windowData->windowBackend = LMFW_WINDOW_BACKEND_NONE;
 }
 
-void lmfw_wl_shutdown(void) {
-    wlInit = false;
+void lmfw_wl_shutdown(lmfw_context* context) {
+    context->wlKeyboardFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+    context->wlPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
 
+    if (context->xdgDecorationManager) zxdg_decoration_manager_v1_destroy(context->xdgDecorationManager);
 
-    for (uint32_t i = 0; i < lmfwWindowCount; i++) {
+    if (context->wlSeat) {
+        wl_seat_release(context->wlSeat);
 
-        if (lmfwWindows[i].platformWindowData.wlWindowData == NULL || lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == NULL) continue;
+        wl_keyboard_release(context->wlKeyboard);
+        wl_pointer_release(context->wlPointer);
 
-        lmfw_wl_close_window(i);
-    }
+        xkb_state_unref(context->wlXkbState);
+        xkb_keymap_unref(context->wlXkbKeymap);
+        xkb_context_unref(context->wlXkbContext);
 
-    zxdg_decoration_manager_v1_destroy(xdgDecorationManager);
-
-    wl_keyboard_release(wlKeyboard);
-    wl_seat_release(wlSeat);
-
-    xkb_state_unref(xkbState);
-    xkb_keymap_unref(xkbKeymap);
-    xkb_context_unref(xkbContext);
-
-    wl_registry_destroy(wlRegistry);
-    wl_display_disconnect(wlDisplay);
-    free(lmfwWindows);
-}
-
-void lmfw_wl_resize(lmfw_window window, uint32_t width, uint32_t height) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            if (windowData->pixels) munmap(windowData->pixels, windowData->width * windowData->height * 4);
-
-            windowData->width = width;
-            windowData->height = height;
-
-            int32_t fileDescriptor = memfd_create("", MFD_CLOEXEC);
-            ftruncate(fileDescriptor, width * height * 4);
-            
-            windowData->pixels = mmap(NULL, width*  height*  4, PROT_READ | PROT_WRITE, MAP_SHARED, fileDescriptor, 0);
-
-            struct wl_shm_pool* pool = wl_shm_create_pool(wlSharedMemory, fileDescriptor, width * height * 4);
-            windowData->platformWindowData.wlWindowData->wlBuffer = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fileDescriptor);
-            break;
-        }
-
-        default: {
-            windowData->width = width;
-            windowData->height = height;
-            break;
+        if (context->wlRelativePointerManager) {
+            zwp_relative_pointer_manager_v1_destroy(context->wlRelativePointerManager);
+            zwp_relative_pointer_v1_destroy(context->wlRelativePointer);
         }
     }
+
+    wl_registry_destroy(context->wlRegistry);
+    wl_display_disconnect(context->wlDisplay);
 }
 
 void lmfw_wl_configure_xdg_surface(void* data, struct xdg_surface* surface, uint32_t serial) {
-    lmfw_window_data* windowData = &lmfwWindows[(lmfw_window)(uintptr_t)data];
+    lmfw_window_data* windowData = data;
     if (!windowData) return;
 
     xdg_surface_ack_configure(surface, serial);
 
-    if ((lmfw_get_graphics_backend((lmfw_window)(uintptr_t)data)) == LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE && !windowData->pixels) {
-        lmfw_wl_resize((lmfw_window)(uintptr_t)data, windowData->width, windowData->height);
-        lmfw_wl_submit_frame((lmfw_window)(uintptr_t)data);
-    }
+    lmfw_window_resized_event_enqueue(windowData, windowData->platformWindowData.wlWindowData->pendingWidthConfiguration, windowData->platformWindowData.wlWindowData->pendingHeightConfiguration);
 }
 
-void lmfw_wl_toplevel_configuration(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height, struct wl_array* states) {
-    if (!width && !height) {
-        return;
-    }
-
-    lmfw_window_data* windowData = &lmfwWindows[(lmfw_window)(uintptr_t)data];
+void lmfw_xdg_toplevel_configuration(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height, struct wl_array* states) {
+    lmfw_window_data* windowData = data;
     if (!windowData) return;
 
-    if (windowData->width != width || windowData->height != height) {
-        lmfw_wl_resize((lmfw_window)(uintptr_t)data, width, height);
-    }
+    windowData->platformWindowData.wlWindowData->pendingWidthConfiguration = width ? width : windowData->platformWindowData.wlWindowData->pendingWidthConfiguration;
+    windowData->platformWindowData.wlWindowData->pendingHeightConfiguration = height ? height : windowData->platformWindowData.wlWindowData->pendingHeightConfiguration;
 }
 
-void lmfw_wl_toplevel_close(void* data, struct xdg_toplevel* toplevel) {
-    lmfw_window_data* windowData = &lmfwWindows[(lmfw_window)(uintptr_t)data];
-
-    windowData->open = false;
+void lmfw_xdg_toplevel_close(void* data, struct xdg_toplevel* toplevel) {
+    lmfw_window_data* windowData = data;
+    lmfw_window_closed_event_enqueue(windowData);
 }
 
-void lmfw_wl_toplevel_configure_bounds(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height) {
+void lmfw_xdg_toplevel_configure_bounds(void* data, struct xdg_toplevel* toplevel, int32_t width, int32_t height) {
 
 }
 
-void lmfw_wl_toplevel_wm_capabilities(void* data, struct xdg_toplevel* toplevel, struct wl_array* states) {
+void lmfw_xdg_toplevel_wm_capabilities(void* data, struct xdg_toplevel* toplevel, struct wl_array* states) {
 
 }
 
 void lmfw_wl_seat_capabilities(void* data, struct wl_seat* seat, uint32_t capabilities) {
-    xkbContext = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    lmfw_context* context = data;
 
-    wlKeyboard = wl_seat_get_keyboard(seat);
-    wl_keyboard_add_listener(wlKeyboard, &wlKeyboardListener, NULL);
+    context->wlXkbContext = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 
-    wlPointer = wl_seat_get_pointer(seat);
-    wl_pointer_add_listener(wlPointer, &wlPointerListener, NULL);
+    context->wlKeyboard = wl_seat_get_keyboard(seat);
+
+
+    struct wl_keyboard_listener wlKeyboardListener = {lmfw_wl_keyboard_keymap, lmfw_wl_keyboard_enter, lmfw_wl_keyboard_leave, lmfw_wl_keyboard_key, lmfw_wl_keyboard_modifiers, lmfw_wl_keyboard_repeat_info};
+    memcpy(&context->wlKeyboardListener, &wlKeyboardListener, sizeof(struct wl_keyboard_listener));
+
+    wl_keyboard_add_listener(context->wlKeyboard, &context->wlKeyboardListener, context);
+
+    context->wlPointer = wl_seat_get_pointer(seat);
+
+    struct wl_pointer_listener wlPointerListener = {lmfw_wl_pointer_enter, lmfw_wl_pointer_leave, lmfw_wl_pointer_motion, lmfw_wl_pointer_button, lmfw_wl_pointer_axis, lmfw_wl_pointer_frame, lmfw_wl_pointer_axis_source, lmfw_wl_pointer_axis_stop, lmfw_wl_pointer_axis_discrete, lmfw_wl_pointer_axis_value120, lmfw_wl_pointer_axis_relative_direction};
+    memcpy(&context->wlPointerListener, &wlPointerListener, sizeof(struct wl_pointer_listener));
+
+    wl_pointer_add_listener(context->wlPointer, &context->wlPointerListener, context);
+
+    if (context->wlRelativePointerManager) {
+        context->wlRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer(context->wlRelativePointerManager, context->wlPointer);
+
+        struct zwp_relative_pointer_v1_listener wlRelativePointerListener = {lmfw_wl_pointer_relative_motion};
+        memcpy(&context->wlRelativePointerListener, &wlRelativePointerListener, sizeof(struct zwp_relative_pointer_v1_listener));
+
+        zwp_relative_pointer_v1_add_listener(context->wlRelativePointer, &context->wlRelativePointerListener, context);
+    }
 }
 
 void lmfw_wl_seat_name(void* data, struct wl_seat* seat, const char* name) {
 
 }
 
-void lmfw_wl_keyboard_keymap(void* data, struct wl_keyboard* wl_keyboard, uint32_t format, int32_t fd, uint32_t size) {
+void lmfw_wl_keyboard_keymap(void* data, struct wl_keyboard* wlKeyboard, uint32_t format, int32_t fd, uint32_t size) {
+    lmfw_context* context = data;
+
     char* keymapString = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
 
-    xkbKeymap = xkb_keymap_new_from_string(xkbContext, keymapString, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    xkbState = xkb_state_new(xkbKeymap);
+    context->wlXkbKeymap = xkb_keymap_new_from_string(context->wlXkbContext, keymapString, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    context->wlXkbState = xkb_state_new(context->wlXkbKeymap);
     munmap(keymapString, size);
     close(fd);
 }
 
-void lmfw_wl_keyboard_enter(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, struct wl_surface* surface, struct wl_array* keys) {
-    for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-        if (lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface) {
-            keyboardFocusedLmfwWindow = i;
+void lmfw_wl_keyboard_enter(void* data, struct wl_keyboard* wlKeyboard, uint32_t serial, struct wl_surface* surface, struct wl_array* keys) {
+    lmfw_context* context = data;
+
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface) {
+            context->wlKeyboardFocusedLmfwWindow = i;
+            lmfw_window_focused_event_enqueue(&context->lmfwWindows[i]);
+            return;
         }
     }
 }
 
-void lmfw_wl_keyboard_leave(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, struct wl_surface* surface) {
-    for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-        if (lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface && keyboardFocusedLmfwWindow == i) {
-            keyboardFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+void lmfw_wl_keyboard_leave(void* data, struct wl_keyboard* wlKeyboard, uint32_t serial, struct wl_surface* surface) {
+    lmfw_context* context = data;
+
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface && context->wlKeyboardFocusedLmfwWindow == i) {
+            context->wlKeyboardFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+            lmfw_window_unfocused_event_enqueue(&context->lmfwWindows[i]);
+            return;
         }
     }
 }
 
-void lmfw_wl_keyboard_key(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
-    if (!lmfwWindows) return;
+void lmfw_wl_keyboard_key(void* data, struct wl_keyboard* wlKeyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+    lmfw_context* context = data;
 
-    xkb_state_update_key(xkbState, key + 8, state ? XKB_KEY_DOWN : XKB_KEY_UP);
+    uint32_t sym = xkb_state_key_get_one_sym(context->wlXkbState, key + 8);
 
-    if (keyboardFocusedLmfwWindow < lmfwWindowCount && key < 139) {
-        lmfwWindows[keyboardFocusedLmfwWindow].keyStates[key] = state;
+    lmfw_key lmfwKey = evdev_to_lmfw_key(key);
+
+    if (LMFW_UNLIKELY(context->wlKeyboardFocusedLmfwWindow >= context->lmfwWindowTail || lmfwKey == LMFW_KEY_ENUM_MAX)) return;
+
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        lmfw_key_pressed_event_enqueue(&context->lmfwWindows[context->wlKeyboardFocusedLmfwWindow], lmfwKey, sym);
+    } else {
+        lmfw_key_released_event_enqueue(&context->lmfwWindows[context->wlKeyboardFocusedLmfwWindow], lmfwKey, sym);
     }
 }
 
-void lmfw_wl_keyboard_modifiers(void* data, struct wl_keyboard* wl_keyboard, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group) {
+void lmfw_wl_keyboard_modifiers(void* data, struct wl_keyboard* wlKeyboard, uint32_t serial, uint32_t modsDepressed, uint32_t modsLatched, uint32_t modsLocked, uint32_t group) {
+    lmfw_context* context = data;
+    xkb_state_update_mask(context->wlXkbState, modsDepressed, modsLatched, modsLocked, 0, 0, group);
+}
+
+void lmfw_wl_keyboard_repeat_info(void* data, struct wl_keyboard* wlKeyboard, int32_t rate, int32_t delay) {
 
 }
 
-void lmfw_wl_keyboard_repeat_info(void* data, struct wl_keyboard* wl_keyboard, int32_t rate, int32_t delay) {
+void lmfw_wl_pointer_enter(void *data, struct wl_pointer* wlPointer, uint32_t serial, struct wl_surface* surface, wl_fixed_t surfaceX, wl_fixed_t surfaceY) {
+    lmfw_context* context = data;
 
-}
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface) {
+            lmfw_window_data* windowData = &context->lmfwWindows[i];
 
-void lmfw_wl_pointer_enter(void *data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface, wl_fixed_t surface_x, wl_fixed_t surface_y) {
-    for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-        if (lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface) {
-            pointerFocusedLmfwWindow = i;
+            lmfw_mouse_enter_event_enqueue(windowData);
+            lmfw_mouse_motion_event_enqueue(windowData, (surfaceX + 0b10000000) >> 8, (surfaceY + 0b10000000) >> 8);
+
+            context->wlPointerFocusedLmfwWindow = i;
+            return;
         }
     }
 }
 
-void lmfw_wl_pointer_leave(void *data, struct wl_pointer* wl_pointer, uint32_t serial, struct wl_surface* surface) {
-    for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-        if (lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface && pointerFocusedLmfwWindow == i) {
-            pointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+void lmfw_wl_pointer_leave(void *data, struct wl_pointer* wlPointer, uint32_t serial, struct wl_surface* surface) {
+    lmfw_context* context = data;
+
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].platformWindowData.wlWindowData->wlSurface == surface && context->wlPointerFocusedLmfwWindow == i) {
+            lmfw_mouse_leave_event_enqueue(&context->lmfwWindows[i]);
+
+            context->wlPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+            return;
         }
     }
 }
 
-void lmfw_wl_pointer_motion(void *data, struct wl_pointer* wl_pointer, uint32_t time, wl_fixed_t surface_x, wl_fixed_t surface_y) {
-    if (pointerFocusedLmfwWindow >= lmfwWindowCount) return;
-    if (!lmfwWindows) return;
+void lmfw_wl_pointer_motion(void *data, struct wl_pointer* wlPointer, uint32_t time, wl_fixed_t surfaceX, wl_fixed_t surfaceY) {
+    lmfw_context* context = data;
 
-    lmfwWindows[pointerFocusedLmfwWindow].pointerX = surface_x;
-    lmfwWindows[pointerFocusedLmfwWindow].pointerY = surface_y;
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail)) return;
+    lmfw_mouse_motion_event_enqueue(&context->lmfwWindows[context->wlPointerFocusedLmfwWindow], (surfaceX + 0b10000000) >> 8, (surfaceY + 0b10000000) >> 8);
 }
 
-void lmfw_wl_pointer_button(void *data, struct wl_pointer* wl_pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+void lmfw_wl_pointer_button(void *data, struct wl_pointer* wlPointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+    lmfw_context* context = data;
 
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail)) return;
+
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[context->wlPointerFocusedLmfwWindow], evdev_to_lmfw_mouse_button(button));
+        return;
+    }
+
+    lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[context->wlPointerFocusedLmfwWindow], evdev_to_lmfw_mouse_button(button));
+}
+
+void lmfw_wl_pointer_axis(void* data, struct wl_pointer* wlPointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail || axis > 1)) return;
+    context->lmfwWindows[context->wlPointerFocusedLmfwWindow].platformWindowData.wlWindowData->pendingAxis[axis] += wl_fixed_to_double(value);
+}
+
+void lmfw_wl_pointer_frame(void* data, struct wl_pointer* wlPointer) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail)) return;
+    lmfw_window_data* windowData = &context->lmfwWindows[context->wlPointerFocusedLmfwWindow];
+
+    float x;
+    float y;
+
+    if (windowData->platformWindowData.wlWindowData->pendingAxisValue120[1] || windowData->platformWindowData.wlWindowData->pendingAxisValue120[0]) {
+        x = (float)windowData->platformWindowData.wlWindowData->pendingAxisValue120[1] / 120.0f;
+        y = (float)windowData->platformWindowData.wlWindowData->pendingAxisValue120[0] / 120.0f;
+    } else if (windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[1] || windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[0]) {
+        x = (float)windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[1];
+        y = (float)windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[0];
+    } else {
+        x = (float)windowData->platformWindowData.wlWindowData->pendingAxis[1];
+        y = (float)windowData->platformWindowData.wlWindowData->pendingAxis[0];
+    }
+
+    lmfw_mouse_scroll_event_enqueue(windowData, x, y, windowData->platformWindowData.wlWindowData->discrete);
+
+    windowData->platformWindowData.wlWindowData->pendingAxis[0] = 0;
+    windowData->platformWindowData.wlWindowData->pendingAxis[1] = 0;
+    windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[0] = 0;
+    windowData->platformWindowData.wlWindowData->pendingAxisDiscrete[1] = 0;
+    windowData->platformWindowData.wlWindowData->pendingAxisValue120[0] = 0;
+    windowData->platformWindowData.wlWindowData->pendingAxisValue120[1] = 0;
+    windowData->platformWindowData.wlWindowData->discrete = false;
+}
+
+void lmfw_wl_pointer_axis_source(void* data, struct wl_pointer* wlPointer, uint32_t axisSource) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail)) return;
+    context->lmfwWindows[context->wlPointerFocusedLmfwWindow].platformWindowData.wlWindowData->discrete = axisSource == WL_POINTER_AXIS_SOURCE_WHEEL || axisSource == WL_POINTER_AXIS_SOURCE_WHEEL_TILT;
+}
+
+void lmfw_wl_pointer_axis_stop(void* data, struct wl_pointer* wlPointer, uint32_t time, uint32_t axis) {
+
+}
+
+void lmfw_wl_pointer_axis_discrete(void* data, struct wl_pointer* wlPointer, uint32_t axis, int32_t discrete) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail || axis > 1)) return;
+    context->lmfwWindows[context->wlPointerFocusedLmfwWindow].platformWindowData.wlWindowData->pendingAxisDiscrete[axis] += discrete;
+}
+
+void lmfw_wl_pointer_axis_value120(void* data, struct wl_pointer* wlPointer, uint32_t axis, int32_t value120) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail || axis > 1)) return;
+    context->lmfwWindows[context->wlPointerFocusedLmfwWindow].platformWindowData.wlWindowData->pendingAxisValue120[axis] += value120;
+}
+
+void lmfw_wl_pointer_axis_relative_direction(void* data, struct wl_pointer* wlPointer, uint32_t axis, uint32_t direction) {
+
+}
+
+void lmfw_wl_pointer_relative_motion(void *data, struct zwp_relative_pointer_v1 *wlRelativePointer, uint32_t utimeHigh, uint32_t utimeLow, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dxUnaccel, wl_fixed_t dyUnaccel) {
+    lmfw_context* context = data;
+
+    if (LMFW_UNLIKELY(context->wlPointerFocusedLmfwWindow >= context->lmfwWindowTail)) return;
+    lmfw_mouse_motion_raw_event_enqueue(&context->lmfwWindows[context->wlPointerFocusedLmfwWindow], (float)wl_fixed_to_double(dx), (float)wl_fixed_to_double(dy));
 }
 
 void lmfw_wl_xdg_ping(void* data, struct xdg_wm_base* shell, uint32_t serial) {
@@ -481,24 +907,40 @@ void lmfw_wl_xdg_ping(void* data, struct xdg_wm_base* shell, uint32_t serial) {
 }
 
 void lmfw_wl_registry_global(void* data, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
+    lmfw_context* context = data;
+
     if (!strcmp(interface, wl_compositor_interface.name)) {
-        wlCompositor = wl_registry_bind(registry, name, &wl_compositor_interface, LMFW_WL_VERSION);
+        context->wlCompositor = wl_registry_bind(registry, name, &wl_compositor_interface, LMFW_WL_VERSION);
     }
 
-    else if (!strcmp(interface, wl_shm_interface.name)) {
-        wlSharedMemory = wl_registry_bind(registry, name, &wl_shm_interface, version);
+    if (!strcmp(interface, zwp_relative_pointer_manager_v1_interface.name)) {
+        context->wlRelativePointerManager = wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
     }
+
+    #ifdef LMFW_SHM_ENABLED
+    else if (!strcmp(interface, wl_shm_interface.name)) {
+        context->wlSharedMemory = wl_registry_bind(registry, name, &wl_shm_interface, version);
+    }
+    #endif
 
     else if (!strcmp(interface, xdg_wm_base_interface.name)) {
-        xdgShell = wl_registry_bind(registry, name, &xdg_wm_base_interface, version);
-        xdg_wm_base_add_listener(xdgShell, &shListener, NULL);
+        context->xdgShell = wl_registry_bind(registry, name, &xdg_wm_base_interface, version);
+
+        struct xdg_wm_base_listener xdgWmBaseListener = {lmfw_wl_xdg_ping};
+        memcpy(&context->xdgWmBaseListener, &xdgWmBaseListener, sizeof(struct xdg_wm_base_listener));
+
+        xdg_wm_base_add_listener(context->xdgShell, &context->xdgWmBaseListener, NULL);
     }
     else if (!strcmp(interface, zxdg_decoration_manager_v1_interface.name)) {
-        xdgDecorationManager = wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1);
+        context->xdgDecorationManager = wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1);
     }
     else if (!strcmp(interface, wl_seat_interface.name)) {
-        wlSeat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
-        wl_seat_add_listener(wlSeat, &wlSeatListener, NULL);
+        context->wlSeat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
+
+        struct wl_seat_listener wlSeatListener = {lmfw_wl_seat_capabilities, lmfw_wl_seat_name};
+        memcpy(&context->wlSeatListener, &wlSeatListener, sizeof(struct wl_seat_listener));
+
+        wl_seat_add_listener(context->wlSeat, &context->wlSeatListener, context);
     }
 }
 
@@ -509,501 +951,363 @@ void lmfw_wl_registry_global_remove(void* data, struct wl_registry* registry, ui
 
 #ifdef LMFW_XCB
 
-bool xcbInit = false;
-xcb_connection_t* xcbConnection;
-xcb_screen_t* xcbScreen;
+void lmfw_xcb_init(lmfw_context* context) {
+    context->xcbPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
 
-void lmfw_xcb_init() {
-    xcbConnection = xcb_connect(NULL, NULL);
-    if (xcb_connection_has_error(xcbConnection)) {
+    context->xcbConnection = xcb_connect(NULL, NULL);
+    if (xcb_connection_has_error(context->xcbConnection)) {
         return;
     }
 
-    xcbScreen = xcb_setup_roots_iterator(xcb_get_setup(xcbConnection)).data;
+    xkb_x11_setup_xkb_extension(context->xcbConnection, XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION, XKB_X11_SETUP_XKB_EXTENSION_NO_FLAGS, NULL, NULL, NULL, NULL);
 
-    xcbInit = true;
+    context->xcbXkbContext = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    int32_t deviceId = xkb_x11_get_core_keyboard_device_id(context->xcbConnection);
+
+    context->xcbXkbKeymap = xkb_x11_keymap_new_from_device(context->xcbXkbContext, context->xcbConnection, deviceId, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    context->xcbXkbState = xkb_state_new(context->xcbXkbKeymap);
+    context->xcbScreen = xcb_setup_roots_iterator(xcb_get_setup(context->xcbConnection)).data;
+
+    const xcb_query_extension_reply_t* extData = xcb_get_extension_data(context->xcbConnection, &xcb_input_id);
+
+    if (extData && extData->present) {
+        context->xcbXInputMajorOpcode = extData->major_opcode;
+
+        xcb_input_xi_query_version_cookie_t cookie = xcb_input_xi_query_version(context->xcbConnection, 2, 0);
+        xcb_input_xi_query_version_reply_t* reply = xcb_input_xi_query_version_reply(context->xcbConnection, cookie, NULL);
+
+        if (reply) {
+            context->xcbXInput2Supported = reply->major_version >= 2;
+            free(reply);
+        }
+    }
 }
 
+lmfw_window lmfw_xcb_create_window(lmfw_context* context, int16_t x, int16_t y, uint16_t width, uint16_t height, const char* title, bool inputPassthrough) {
+    lmfw_window window = LMFW_WINDOW_INVALID;
 
-
-lmfw_window lmfw_xcb_create_window(int16_t x, int16_t y, uint16_t width, uint16_t height, const char* title, lmfw_window_type windowType, bool inputPassthrough) {
-    if (!xcbInit) {
-        return LMFW_WINDOW_INVALID;
+    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+        if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_NONE) {
+            window = i;
+            break;
+        }
     }
 
-    lmfwWindowCount++;
-
-    uint32_t oldLmfwWindowCapacity = lmfwWindowCapacity;
-    if (lmfwWindowCount >= lmfwWindowCapacity) {
-        lmfwWindowCapacity = lmfwWindowCapacity ? lmfwWindowCapacity * 2 : 1;
-        lmfwWindows = realloc(lmfwWindows, lmfwWindowCapacity * sizeof(lmfw_window_data));
-
-        memset(&lmfwWindows[oldLmfwWindowCapacity], 0, (lmfwWindowCapacity - oldLmfwWindowCapacity) * sizeof(lmfw_window_data));
+    if (window == LMFW_WINDOW_INVALID) {
+        window = context->lmfwWindowTail;
+        context->lmfwWindowTail++;
     }
 
-    lmfw_window window = lmfwWindowCount - 1;
-    lmfw_window_data* windowData = &lmfwWindows[window];
+    if (context->lmfwWindowTail >= context->lmfwWindowCapacity) {
+        uint32_t oldLmfwWindowCapacity = context->lmfwWindowCapacity;
+        context->lmfwWindowCapacity = context->lmfwWindowCapacity ? context->lmfwWindowCapacity * 2 : 1;
+        context->lmfwWindows = realloc(context->lmfwWindows, context->lmfwWindowCapacity * sizeof(lmfw_window_data));
 
-    windowData->width = width;
-    windowData->height = height;
-    windowData->windowType = (windowType & 0b00000001) | LMFW_WINDOW_TYPE_WINDOW_BACKEND_XCB;
+        memset(&context->lmfwWindows[oldLmfwWindowCapacity], 0, (context->lmfwWindowCapacity - oldLmfwWindowCapacity) * sizeof(lmfw_window_data));
+    }
+
+    lmfw_window_data* windowData = &context->lmfwWindows[window];
+
+    windowData->windowBackend = LMFW_WINDOW_BACKEND_XCB;
+    windowData->eventQueue.capacity = LMFW_EVENT_QUEUE_STARTING_CAPACITY;
+    windowData->eventQueue.events = malloc(LMFW_EVENT_QUEUE_STARTING_CAPACITY * sizeof(lmfw_event));
     windowData->platformWindowData.xcbWindowData = malloc(sizeof(lmfw_xcb_window_data));
-    windowData->open = false;
-
-    windowData->platformWindowData.xcbWindowData->xcbWindow = xcb_generate_id(xcbConnection);
+    windowData->platformWindowData.xcbWindowData->xcbWindow = xcb_generate_id(context->xcbConnection);
 
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-    uint32_t values[2] = {xcbScreen->white_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_POINTER_MOTION};
+    uint32_t values[2] = {context->xcbScreen->white_pixel,
+        XCB_EVENT_MASK_KEY_PRESS |
+        XCB_EVENT_MASK_KEY_RELEASE |
+        XCB_EVENT_MASK_BUTTON_PRESS |
+        XCB_EVENT_MASK_BUTTON_RELEASE |
+        XCB_EVENT_MASK_ENTER_WINDOW |
+        XCB_EVENT_MASK_LEAVE_WINDOW |
+        XCB_EVENT_MASK_POINTER_MOTION |
+        XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+        XCB_EVENT_MASK_FOCUS_CHANGE
+    };
 
     xcb_create_window(
-        xcbConnection,
+        context->xcbConnection,
         XCB_COPY_FROM_PARENT,
         windowData->platformWindowData.xcbWindowData->xcbWindow,
-        xcbScreen->root,
+        context->xcbScreen->root,
         x, y,
         width, height,
         0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT,
-        xcbScreen->root_visual,
+        context->xcbScreen->root_visual,
         mask,
         values
     );
 
-    xcb_change_property(xcbConnection, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, strlen(title), title);
+    if (context->xcbXInput2Supported) {
+        struct {
+            xcb_input_event_mask_t header;
+            uint32_t mask;
+        } mask;
 
-    xcb_map_window(xcbConnection, windowData->platformWindowData.xcbWindowData->xcbWindow);
-    xcb_flush(xcbConnection);
+        mask.header.deviceid = XCB_INPUT_DEVICE_ALL_MASTER;
+        mask.header.mask_len = 1;
+        mask.mask = XCB_INPUT_XI_EVENT_MASK_RAW_MOTION;
 
-    if (lmfw_get_graphics_backend(window) == LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE) {
-        windowData->platformWindowData.xcbWindowData->xcbGraphicsContext = xcb_generate_id(xcbConnection);
-        xcb_create_gc(xcbConnection, windowData->platformWindowData.xcbWindowData->xcbGraphicsContext, windowData->platformWindowData.xcbWindowData->xcbWindow, 0, NULL);
+        xcb_input_xi_select_events(context->xcbConnection, context->xcbScreen->root, 1, &mask.header);
     }
 
-    windowData->open = true;
+    xcb_change_property(context->xcbConnection, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, strlen(title), title);
+    xcb_map_window(context->xcbConnection, windowData->platformWindowData.xcbWindowData->xcbWindow);
+    xcb_flush(context->xcbConnection);
 
     return window;
 }
 
-xcb_connection_t* lmfw_xcb_get_connection() {
-    return xcbConnection;
-}
-
-xcb_window_t lmfw_xcb_get_window(lmfw_window window) {
-    return lmfwWindows[window].platformWindowData.xcbWindowData->xcbWindow;
-}
-
-void lmfw_xcb_poll_events(bool blocking) {
+void lmfw_xcb_poll_events(lmfw_context* context, bool blocking) {
     xcb_generic_event_t* xcbEvent;
 
-    while ((xcbEvent = xcb_poll_for_event(xcbConnection))) {
-        switch (xcbEvent->response_type & ~0x80) {
-            case (XCB_CONFIGURE_NOTIFY): {
-                xcb_configure_notify_event_t* xcbConfigureEvent = (xcb_configure_notify_event_t*)xcbEvent;
-
-                lmfw_window_data* windowData;
-
-                for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-                    if (lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbConfigureEvent->window) {
-                        windowData = &lmfwWindows[i];
-                    }
-                }
-
-                if (!windowData) break;
-
-                windowData->width = xcbConfigureEvent->width;
-                windowData->height = xcbConfigureEvent->height;
-                break;
-            }
+    while ((xcbEvent = xcb_poll_for_event(context->xcbConnection))) {
+        switch (xcbEvent->response_type & 0b01111111) {
             case (XCB_KEY_PRESS): {
                 xcb_key_press_event_t* xcbKeyPressEvent = (xcb_key_press_event_t*)xcbEvent;
 
-                lmfw_window_data* windowData;
-
-                for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-                    if (lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbKeyPressEvent->event) {
-                        windowData = &lmfwWindows[i];
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbKeyPressEvent->event) {
+                        lmfw_key lmfwKey = evdev_to_lmfw_key(xcbKeyPressEvent->detail - 8);
+                        if (lmfwKey != LMFW_KEY_ENUM_MAX) {
+                            uint32_t sym = xkb_state_key_get_one_sym(context->xcbXkbState, xcbKeyPressEvent->detail);
+                            lmfw_key_pressed_event_enqueue(&context->lmfwWindows[i], lmfwKey, sym);
+                        }
+                        break;
                     }
                 }
-
-                if (!windowData) break;
-
-                windowData->keyStates[xcbKeyPressEvent->detail - 8] = true;
 
                 break;
             }
             case (XCB_KEY_RELEASE): {
                 xcb_key_release_event_t* xcbKeyReleaseEvent = (xcb_key_release_event_t*)xcbEvent;
 
-                lmfw_window_data* windowData;
-
-                for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-                    if (lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbKeyReleaseEvent->event) {
-                        windowData = &lmfwWindows[i];
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbKeyReleaseEvent->event) {
+                        lmfw_key lmfwKey = evdev_to_lmfw_key(xcbKeyReleaseEvent->detail - 8);
+                        if (lmfwKey != LMFW_KEY_ENUM_MAX) {
+                            uint32_t sym = xkb_state_key_get_one_sym(context->xcbXkbState, xcbKeyReleaseEvent->detail);
+                            lmfw_key_released_event_enqueue(&context->lmfwWindows[i], lmfwKey, sym);
+                        }
+                        break;
                     }
                 }
 
-                if (!windowData) break;
+                break;
+            }
+            case (XCB_BUTTON_PRESS): {
+                xcb_button_press_event_t* xcbButtonPressEvent = (xcb_button_press_event_t*)xcbEvent;
 
-                windowData->keyStates[xcbKeyReleaseEvent->detail - 8] = false;
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbButtonPressEvent->event) {
+                        switch (xcbButtonPressEvent->detail) {
+                            case (1): lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_LEFT); break;
+                            case (2): lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_MIDDLE); break;
+                            case (3): lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_RIGHT); break;
+                            case (4): lmfw_mouse_scroll_event_enqueue(&context->lmfwWindows[i], 0.0f, 1.0f, true); break;
+                            case (5): lmfw_mouse_scroll_event_enqueue(&context->lmfwWindows[i], 0.0f, -1.0f, true); break;
+                            case (6): lmfw_mouse_scroll_event_enqueue(&context->lmfwWindows[i], 1.0f, 0.0f, true); break;
+                            case (7): lmfw_mouse_scroll_event_enqueue(&context->lmfwWindows[i], -1.0f, 0.0f, true); break;
+                            case (8): lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_BACK); break;
+                            case (9): lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_FORWARD); break;
+                            default: if (xcbButtonPressEvent->detail < 20) lmfw_mouse_button_pressed_event_enqueue(&context->lmfwWindows[i], xcbButtonPressEvent->detail - 10); break;
+                        }
 
+                        break;
+                    }
+                }
+                break;
+            }
+            case (XCB_BUTTON_RELEASE): {
+                xcb_button_release_event_t* xcbButtonReleaseEvent = (xcb_button_release_event_t*)xcbEvent;
+
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbButtonReleaseEvent->event) {
+                        switch (xcbButtonReleaseEvent->detail) {
+                            case (1): lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_LEFT); break;
+                            case (2): lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_MIDDLE); break;
+                            case (3): lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_RIGHT); break;
+                            case (4): break;
+                            case (5): break;
+                            case (6): break;
+                            case (7): break;
+                            case (8): lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_BACK); break;
+                            case (9): lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], LMFW_MOUSE_BUTTON_FORWARD); break;
+                            default: if (xcbButtonReleaseEvent->detail < 20) lmfw_mouse_button_released_event_enqueue(&context->lmfwWindows[i], xcbButtonReleaseEvent->detail - 10); break;
+                        }
+
+                        break;
+                    }
+                }
                 break;
             }
             case (XCB_MOTION_NOTIFY): {
                 xcb_motion_notify_event_t* xcbMotionEvent = (xcb_motion_notify_event_t*)xcbEvent;
 
-                lmfw_window_data* windowData;
-
-                for (uint32_t i = 0; i < lmfwWindowCount; i++) {
-                    if (lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbMotionEvent->event) {
-                        windowData = &lmfwWindows[i];
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbMotionEvent->event) {
+                        lmfw_mouse_motion_event_enqueue(&context->lmfwWindows[i], xcbMotionEvent->event_x, xcbMotionEvent->event_y);
+                        break;
                     }
                 }
 
-                if (!windowData) break;
+                break;
+            }
+            case (XCB_ENTER_NOTIFY): {
+                xcb_enter_notify_event_t* xcbEnterNotifyEvent = (xcb_enter_notify_event_t*)xcbEvent;
 
-                if (xcbMotionEvent->event_x < 0) {
-                    windowData->pointerX = 0;
-                } else if (xcbMotionEvent->event_x > windowData->width) {
-                    windowData->pointerX = windowData->width;
-                } else {
-                    windowData->pointerX = xcbMotionEvent->event_x << 8;
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbEnterNotifyEvent->event) {
+                        lmfw_mouse_enter_event_enqueue(&context->lmfwWindows[i]);
+
+                        context->xcbPointerFocusedLmfwWindow = i;
+                        break;
+                    }
                 }
 
-                if (xcbMotionEvent->event_y < 0) {
-                    windowData->pointerY = 0;
-                } else if (xcbMotionEvent->event_y > windowData->width) {
-                    windowData->pointerY = windowData->width;
-                } else {
-                    windowData->pointerY = xcbMotionEvent->event_y << 8;
+                break;
+            }
+            case (XCB_LEAVE_NOTIFY): {
+                xcb_leave_notify_event_t* xcbLeaveNotifyEvent = (xcb_leave_notify_event_t*)xcbEvent;
+
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbLeaveNotifyEvent->event) {
+                        lmfw_mouse_leave_event_enqueue(&context->lmfwWindows[i]);
+
+                        context->xcbPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
+                        break;
+                    }
                 }
+
+                break;
+            }
+            case (XCB_FOCUS_IN): {
+                xcb_focus_in_event_t* xcbFocusInEvent = (xcb_focus_in_event_t*)xcbEvent;
+
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbFocusInEvent->event) {
+                        lmfw_window_focused_event_enqueue(&context->lmfwWindows[i]);
+                        break;
+                    }
+                }
+
+                break;
+            }
+            case (XCB_FOCUS_OUT): {
+                xcb_focus_out_event_t* xcbFocusOutEvent = (xcb_focus_out_event_t*)xcbEvent;
+
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbFocusOutEvent->event) {
+                        lmfw_window_unfocused_event_enqueue(&context->lmfwWindows[i]);
+                        break;
+                    }
+                }
+
+                break;
+            }
+            case (XCB_CONFIGURE_NOTIFY): {
+                xcb_configure_notify_event_t* xcbConfigureEvent = (xcb_configure_notify_event_t*)xcbEvent;
+
+                for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                    if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbConfigureEvent->window) {
+                        lmfw_window_resized_event_enqueue(&context->lmfwWindows[i], xcbConfigureEvent->width, xcbConfigureEvent->height);
+
+                        if (xcbEvent->response_type & 0b10000000) lmfw_window_moved_event_enqueue(&context->lmfwWindows[i], xcbConfigureEvent->x, xcbConfigureEvent->y);
+                        break;
+                    }
+                }
+
+                break;
+            }
+            case (XCB_CLIENT_MESSAGE): {
+                xcb_client_message_event_t* xcbClientMessageEvent = (xcb_client_message_event_t*)xcbEvent;
+
+                xcb_intern_atom_cookie_t wmProtocolsCookie = xcb_intern_atom(context->xcbConnection, false, strlen("WM_PROTOCOLS"), "WM_PROTOCOLS");
+                xcb_intern_atom_reply_t* wmProtocolsReply = xcb_intern_atom_reply(context->xcbConnection, wmProtocolsCookie, NULL);
+                if (!wmProtocolsReply) break;
+
+                xcb_intern_atom_cookie_t wmDeleteWindowCookie = xcb_intern_atom(context->xcbConnection, false, strlen("WM_DELETE_WINDOW"), "WM_DELETE_WINDOW");
+                xcb_intern_atom_reply_t* wmDeleteWindowReply = xcb_intern_atom_reply(context->xcbConnection, wmDeleteWindowCookie, NULL);
+                if (!wmDeleteWindowReply) {
+                    free(wmProtocolsReply);
+                    break;
+                }
+
+                if (xcbClientMessageEvent->type == wmProtocolsReply->atom && xcbClientMessageEvent->data.data32[0] == wmDeleteWindowReply->atom) {
+                    for (uint32_t i = 0; i < context->lmfwWindowTail; i++) {
+                        if (context->lmfwWindows[i].windowBackend == LMFW_WINDOW_BACKEND_XCB && context->lmfwWindows[i].platformWindowData.xcbWindowData->xcbWindow == xcbClientMessageEvent->window) {
+                            lmfw_window_closed_event_enqueue(&context->lmfwWindows[i]);
+                            break;
+                        }
+                    }
+                }
+
+                break;
+            }
+            case (XCB_GE_GENERIC): {
+                xcb_ge_generic_event_t* xcbGeGenericEvent = (xcb_ge_generic_event_t*)xcbEvent;
+
+                if (xcbGeGenericEvent->extension == context->xcbXInputMajorOpcode && xcbGeGenericEvent->event_type == XCB_INPUT_RAW_MOTION && context->xcbPointerFocusedLmfwWindow != LMFW_WINDOW_INVALID) {
+                    xcb_input_raw_motion_event_t* xcbRawMotionEvent = (xcb_input_raw_motion_event_t*)xcbEvent;
+
+                    uint32_t* valuatorMask = xcb_input_raw_button_press_valuator_mask(xcbRawMotionEvent);
+                    xcb_input_fp3232_t* rawValues = xcb_input_raw_button_press_axisvalues(xcbRawMotionEvent);
+                    uint32_t maskLen = xcb_input_raw_button_press_valuator_mask_length(xcbRawMotionEvent);
+
+                    double x = 0.0;
+                    double y = 0.0;
+
+                    if (maskLen > 0) {
+                        if (valuatorMask[0] & (0b1)) {
+                            xcb_input_fp3232_t v = rawValues[0];
+                            x = (double)v.integral + (double)v.frac / 4294967296.0;
+                        }
+
+                        if (valuatorMask[0] & (0b10)) {
+                            xcb_input_fp3232_t v = rawValues[valuatorMask[0] & (0b1)];
+                            y = (double)v.integral + (double)v.frac / 4294967296.0;
+                        }
+                    }
+
+                    lmfw_mouse_motion_raw_event_enqueue(&context->lmfwWindows[context->xcbPointerFocusedLmfwWindow], (float)x, (float)y);
+                }
+
                 break;
             }
             default: {
                 break;
             }
         }
+
+        free(xcbEvent);
     }
 }
 
-void lmfw_xcb_push_pixels(lmfw_window window, uint16_t width, uint16_t height, int16_t dstOffsetX, int16_t dstOffsetY, const uint8_t* pixels) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
+void lmfw_xcb_close_window(lmfw_context* context, lmfw_window window) {
+    lmfw_window_data* windowData = &context->lmfwWindows[window];
 
-    xcb_put_image(xcbConnection,
-        XCB_IMAGE_FORMAT_Z_PIXMAP,
-        windowData->platformWindowData.xcbWindowData->xcbWindow,
-        windowData->platformWindowData.xcbWindowData->xcbGraphicsContext,
-        width,
-        height,
-        dstOffsetX,
-        dstOffsetY,
-        0,
-        24,
-        width * height * 3,
-        pixels
-    );
-}
+    if (window == context->xcbPointerFocusedLmfwWindow) context->xcbPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
 
-void lmfw_xcb_submit_frame(lmfw_window window) {
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
+    xcb_destroy_window(context->xcbConnection, windowData->platformWindowData.xcbWindowData->xcbWindow);
 
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            xcb_flush(xcbConnection);
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
-}
-
-void lmfw_xcb_close_window(lmfw_window window) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    xcb_destroy_window(xcbConnection, windowData->platformWindowData.xcbWindowData->xcbWindow);
-    xcb_free_gc(xcbConnection, windowData->platformWindowData.xcbWindowData->xcbGraphicsContext);
-
-    xcb_flush(xcbConnection);
-
-
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
-
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
+    xcb_flush(context->xcbConnection);
 
     free(windowData->platformWindowData.xcbWindowData);
-    memset(windowData, 0, sizeof(lmfw_window_data));
+
+    free(windowData->eventQueue.events);
+    windowData->windowBackend = LMFW_WINDOW_BACKEND_NONE;
 }
 
-void lmfw_xcb_shutdown() {
-    xcb_disconnect(xcbConnection);
-}
-#endif
+void lmfw_xcb_shutdown(lmfw_context* context) {
+    context->xcbPointerFocusedLmfwWindow = LMFW_WINDOW_INVALID;
 
-#ifdef LMFW_XLIB
+    xkb_state_unref(context->xcbXkbState);
+    xkb_keymap_unref(context->xcbXkbKeymap);
+    xkb_context_unref(context->xcbXkbContext);
 
-bool xlibInit = false;
-Display* xlibDisplay;
-int xlibScreen;
-Window xlibRootWindow;
-XVisualInfo xlibVisualInfo;
-XContext xlibContext;
-
-void lmfw_xlib_init() {
-    xlibDisplay = XOpenDisplay(NULL);
-    xlibScreen = DefaultScreen(xlibDisplay);
-    xlibRootWindow = RootWindow(xlibDisplay, xlibScreen);
-    XMatchVisualInfo(xlibDisplay, xlibScreen, 24, TrueColor, &xlibVisualInfo);
-    xlibContext = XUniqueContext();
-
-    xlibInit = true;
-}
-
-lmfw_window lmfw_xlib_create_window(int16_t x, int16_t y, uint16_t width, uint16_t height, const char* title, lmfw_window_type windowType, bool inputPassthrough) {
-    if (!xlibInit) {
-        return LMFW_WINDOW_INVALID;
-    }
-
-    lmfwWindowCount++;
-
-    uint32_t oldLmfwWindowCapacity = lmfwWindowCapacity;
-    if (lmfwWindowCount >= lmfwWindowCapacity) {
-        lmfwWindowCapacity = lmfwWindowCapacity ? lmfwWindowCapacity * 2 : 1;
-        lmfwWindows = realloc(lmfwWindows, lmfwWindowCapacity * sizeof(lmfw_window_data));
-
-        memset(&lmfwWindows[oldLmfwWindowCapacity], 0, (lmfwWindowCapacity - oldLmfwWindowCapacity) * sizeof(lmfw_window_data));
-    }
-
-    lmfw_window window = lmfwWindowCount - 1;
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    windowData->width = width;
-    windowData->height = height;
-    windowData->windowType = (windowType & 0b00000001) | LMFW_WINDOW_TYPE_WINDOW_BACKEND_XLIB;
-    windowData->platformWindowData.xlibWindowData = malloc(sizeof(lmfw_xlib_window_data));
-    windowData->open = false;
-
-    XSetWindowAttributes xlibWindowAttributes = {0};
-
-    xlibWindowAttributes.colormap = XCreateColormap(
-        xlibDisplay,
-        xlibRootWindow,
-        xlibVisualInfo.visual,
-        AllocNone
-    );
-
-    xlibWindowAttributes.event_mask = StructureNotifyMask | KeyPressMask | KeyReleaseMask | PointerMotionMask;
-
-    windowData->platformWindowData.xlibWindowData->xlibWindow = XCreateWindow(
-        xlibDisplay,
-        xlibRootWindow,
-        x,
-        y,
-        width,
-        height,
-        0,
-        xlibVisualInfo.depth,
-        InputOutput,
-        xlibVisualInfo.visual,
-        CWColormap | CWEventMask,
-        &xlibWindowAttributes
-    );
-
-    XSaveContext(xlibDisplay, windowData->platformWindowData.xlibWindowData->xlibWindow, xlibContext, (char*)(uintptr_t)windowData);
-
-    Atom net_wm_name = XInternAtom(xlibDisplay, "_NET_WM_NAME", False);
-    Atom utf8_string = XInternAtom(xlibDisplay, "UTF8_STRING", False);
-
-    XChangeProperty(
-        xlibDisplay,
-        windowData->platformWindowData.xlibWindowData->xlibWindow,
-        net_wm_name,
-        utf8_string,
-        8,
-        PropModeReplace,
-        (unsigned char*)title,
-        strlen(title)
-    );
-
-    XMapWindow(xlibDisplay, windowData->platformWindowData.xlibWindowData->xlibWindow);
-    XFlush(xlibDisplay);
-
-    if (lmfw_get_graphics_backend(window) == LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE) {
-        XCreateGC(xlibDisplay, windowData->platformWindowData.xlibWindowData->xlibWindow, 0, NULL);
-    }
-
-    windowData->open = true;
-
-    return window;
-}
-
-Display* lmfw_xlib_get_display() {
-    return xlibDisplay;
-}
-
-Window lmfw_xlib_get_window(lmfw_window window) {
-    return lmfwWindows[window].platformWindowData.xlibWindowData->xlibWindow;
-}
-
-void lmfw_xlib_poll_events(bool blocking) {
-    while (XPending(xlibDisplay)) {
-        XEvent xlibEvent;
-        XNextEvent(xlibDisplay, &xlibEvent);
-
-        switch (xlibEvent.type) {
-            case ConfigureNotify: {
-                XConfigureEvent* xlibConfigureEvent = (XConfigureEvent*)&xlibEvent;
-
-                XPointer xlibPointer;
-                XFindContext(xlibDisplay, xlibConfigureEvent->window, xlibContext, &xlibPointer);
-
-                lmfw_window_data* windowData = (lmfw_window_data*)xlibPointer;
-
-                windowData->width = xlibConfigureEvent->width;
-                windowData->height = xlibConfigureEvent->height;
-
-                break;
-            }
-            case (KeyPress): {
-                XKeyPressedEvent* xlibKeyPressedEvent = (XKeyPressedEvent*)&xlibEvent;
-
-                XPointer xlibPointer;
-                XFindContext(xlibDisplay, xlibKeyPressedEvent->window, xlibContext, &xlibPointer);
-
-                lmfw_window_data* windowData = (lmfw_window_data*)xlibPointer;
-
-                windowData->keyStates[xlibKeyPressedEvent->keycode - 8] = true;
-
-                break;
-            }
-            case (KeyRelease): {
-                XKeyReleasedEvent* xlibKeyReleasedEvent = (XKeyReleasedEvent*)&xlibEvent;
-
-                XPointer xlibPointer;
-                XFindContext(xlibDisplay, xlibKeyReleasedEvent->window, xlibContext, &xlibPointer);
-
-                lmfw_window_data* windowData = (lmfw_window_data*)xlibPointer;
-
-                windowData->keyStates[xlibKeyReleasedEvent->keycode - 8] = false;
-
-                break;
-            }
-            case (MotionNotify): {
-                XMotionEvent* xlibMotionEvent = (XMotionEvent*)&xlibEvent;
-
-                XPointer xlibPointer;
-                XFindContext(xlibDisplay, xlibMotionEvent->window, xlibContext, &xlibPointer);
-
-                lmfw_window_data* windowData = (lmfw_window_data*)xlibPointer;
-
-                if (xlibMotionEvent->x < 0) {
-                    windowData->pointerX = 0;
-                } else if (xlibMotionEvent->x > windowData->width) {
-                    windowData->pointerX = windowData->width;
-                } else {
-                    windowData->pointerX = xlibMotionEvent->x << 8;
-                }
-
-                if (xlibMotionEvent->y < 0) {
-                    windowData->pointerY = 0;
-                } else if (xlibMotionEvent->y > windowData->width) {
-                    windowData->pointerY = windowData->width;
-                } else {
-                    windowData->pointerY = xlibMotionEvent->y << 8;
-                }
-                break;
-            }
-            default: {
-                break;
-            }
-        }
-    }
-}
-
-void lmfw_xlib_push_pixels(lmfw_window window, uint32_t srcOffsetX, uint32_t srcOffsetY, uint32_t dstOffsetX, uint32_t dstOffsetY, uint32_t width, uint32_t height, const uint8_t* pixels) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-
-    XImage* xlibImage = XCreateImage(
-        xlibDisplay,
-        xlibVisualInfo.visual,
-        24,
-        ZPixmap,
-        0,
-        (char*)pixels,
-        width,
-        height,
-        32,
-        0
-    );
-
-    XPutImage(
-        xlibDisplay,
-        windowData->platformWindowData.xlibWindowData->xlibWindow,
-        windowData->platformWindowData.xlibWindowData->xlibGraphicsContext,
-        xlibImage,
-        srcOffsetX,
-        srcOffsetY,
-        dstOffsetX,
-        dstOffsetY,
-        width,
-        height
-    );
-}
-
-void lmfw_xlib_submit_frame(lmfw_window window) {
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
-
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            XFlush(xlibDisplay);
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
-}
-
-void lmfw_xlib_close_window(lmfw_window window) {
-    lmfw_window_data* windowData = &lmfwWindows[window];
-    XDestroyWindow(xlibDisplay, windowData->platformWindowData.xlibWindowData->xlibWindow);
-
-    XFlush(xlibDisplay);
-
-    switch (lmfw_get_graphics_backend(window)) {
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_NONE: {
-            break;
-        }
-
-        case LMFW_WINDOW_TYPE_GRAPHICS_BACKEND_SOFTWARE: {
-            break;
-        }
-
-        default: {
-            break;
-        }
-    }
-
-    free(windowData->platformWindowData.xlibWindowData);
-    memset(windowData, 0, sizeof(lmfw_window_data));
-}
-
-void lmfw_xlib_shutdown() {
-    XCloseDisplay(xlibDisplay);
+    xcb_disconnect(context->xcbConnection);
 }
 #endif
